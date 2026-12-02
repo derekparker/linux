@@ -24,6 +24,7 @@
 #include <linux/key.h>
 #include <linux/namei.h>
 #include <linux/file.h>
+#include <linux/simd_regs.h>
 
 #include <net/bpf_sk_storage.h>
 
@@ -3459,6 +3460,51 @@ __bpf_kfunc __u64 *bpf_session_cookie(void *ctx)
 	return session_ctx->data;
 }
 
+/**
+ * bpf_get_user_simd_reg - Read a user-space SIMD register of the current task
+ * @dst__uninit: destination buffer; its previous contents are not read
+ * @dst__sz: size of @dst__uninit, which also selects the width read;
+ *           supported widths and their byte representation are
+ *           architecture-defined
+ * @regno: architecture-defined SIMD register number; on x86-64, 0-15
+ *         selects XMM0-XMM15
+ *
+ * Copies the user-space register state of the current task. In a uprobe
+ * handler these are the traced function's floating-point arguments (at
+ * entry) or return value (at return), which register-based calling
+ * conventions often never spill to memory. On x86-64, @dst__sz may be 8
+ * (the low 64 bits, i.e. a scalar double or float) or 16 (the full
+ * register).
+ *
+ * The kfunc supports task context with interrupts enabled, which is where
+ * uprobe handlers run. Preemption may already be disabled, as it commonly
+ * is while a BPF program runs. Hardirq, NMI and interrupts-disabled
+ * context, and tasks without user state (kernel and user-worker threads),
+ * are rejected here; the architecture additionally rejects any state in
+ * which the live registers do not belong to the current task's user context:
+ * kernel_fpu_begin() sections, a KVM guest's registers, and probes placed
+ * inside the FPU core's own critical sections.
+ *
+ * At a kprobe on a kernel function the values are the interrupted task's
+ * *user-space* registers, which are unrelated to that kernel function's
+ * own arguments.
+ *
+ * Return: @dst__sz on success, -EINVAL when the architecture rejects
+ * @regno or @dst__sz, -EAGAIN when this call's context cannot yield the
+ * register, or -EOPNOTSUPP when the architecture has no implementation.
+ */
+__bpf_kfunc int bpf_get_user_simd_reg(void *dst__uninit, u32 dst__sz, u32 regno)
+{
+	if (!in_task() || irqs_disabled())
+		return -EAGAIN;
+
+	/* Only user tasks have user SIMD state; the architecture checks too. */
+	if (!is_user_task(current))
+		return -EAGAIN;
+
+	return arch_read_user_simd_reg(regno, dst__uninit, dst__sz);
+}
+
 __bpf_kfunc_end_defs();
 
 BTF_KFUNCS_START(session_kfunc_set_ids)
@@ -3483,12 +3529,22 @@ static const struct btf_kfunc_id_set bpf_session_kfunc_set = {
 	.filter = bpf_session_filter,
 };
 
+BTF_KFUNCS_START(user_simd_kfunc_set_ids)
+BTF_ID_FLAGS(func, bpf_get_user_simd_reg, KF_PERFMON)
+BTF_KFUNCS_END(user_simd_kfunc_set_ids)
+
+static const struct btf_kfunc_id_set bpf_user_simd_kfunc_set = {
+	.owner = THIS_MODULE,
+	.set = &user_simd_kfunc_set_ids,
+};
+
 static int __init bpf_trace_kfuncs_init(void)
 {
 	int err = 0;
 
 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_KPROBE, &bpf_session_kfunc_set);
 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &bpf_session_kfunc_set);
+	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_KPROBE, &bpf_user_simd_kfunc_set);
 
 	return err;
 }
