@@ -20,6 +20,7 @@
 #include <linux/hardirq.h>
 #include <linux/kvm_types.h>
 #include <linux/pkeys.h>
+#include <linux/simd_regs.h>
 #include <linux/vmalloc.h>
 
 #include "context.h"
@@ -491,6 +492,95 @@ int fpu_copy_uabi_to_guest_fpstate(struct fpu_guest *gfpu, const void *buf,
 }
 EXPORT_SYMBOL_FOR_KVM(fpu_copy_uabi_to_guest_fpstate);
 #endif /* CONFIG_KVM */
+
+#ifdef CONFIG_HAVE_USER_SIMD_REG_ACCESS
+/*
+ * fpregs_lock() is not a lock object: it is local_bh_disable(), or
+ * preempt_disable() on PREEMPT_RT. The only trace it leaves is the
+ * preempt_count() field it incremented, so that field is what tells us
+ * whether such a section is already active. irq_fpu_usable() reads
+ * softirq_count() for the same reason.
+ *
+ * This over-approximates: any local_bh_disable(), and softirq processing
+ * itself, sets the same field. Refusing those too costs a dropped read,
+ * which is the safe direction.
+ */
+static bool fpregs_lock_active(void)
+{
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		return preempt_count() & PREEMPT_MASK;
+	return softirq_count();
+}
+
+/*
+ * Read 8 or 16 bytes of one of the current task's user XMM registers.
+ *
+ * The bytes are taken from the current task's fpstate. If the user registers are
+ * still live in hardware they are saved there first, exactly as
+ * fpu_sync_fpstate() does for ptrace and math_error(). That
+ * is a pure snapshot: the registers stay valid and TIF_NEED_FPU_LOAD is
+ * left alone, so nothing changes for the rest of the FPU state machine
+ * and no XRSTOR is added to the return to user space.
+ *
+ * The snapshot is only correct while the live registers and fpu->fpstate
+ * both describe the current task's user state, which task context outside any
+ * fpregs_lock() section guarantees. Inside such a section the FPU core
+ * transiently breaks that invariant: fpu_swap_kvm_fpstate() points
+ * fpu->fpstate back at the task's fpstate while the guest's registers
+ * are still live, kernel_fpu_begin() claims the registers, and
+ * fpregs_lock_and_load() callers modify registers the fpstate does not
+ * yet reflect. A probe placed in such a section reaches this function on
+ * the same task, so refuse unless this would be the outermost
+ * fpregs_lock() section. kernel_fpu_allowed and fpstate::is_guest cover
+ * the two ownership states that persist outside a locked section.
+ */
+int arch_read_user_simd_reg(u32 regno, void *dst, u32 len)
+{
+	struct fpstate *fps;
+	struct fpu *fpu;
+	void *xmm;
+	int ret = len;
+
+	if (regno >= 16 || (len != 8 && len != 16))
+		return -EINVAL;
+
+	if (current->flags & (PF_KTHREAD | PF_USER_WORKER))
+		return -EAGAIN;
+
+	if (fpregs_lock_active())
+		return -EAGAIN;
+
+	fpu = x86_task_fpu(current);
+
+	fpregs_lock();
+
+	fps = fpu->fpstate;
+	if (!this_cpu_read(kernel_fpu_allowed) || fps->is_guest) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
+
+	if (!test_thread_flag(TIF_NEED_FPU_LOAD))
+		save_fpregs_to_fpstate(fpu);
+
+	if (use_xsave()) {
+		/* An absent init-state SSE component represents all zeroes. */
+		xmm = get_xsave_addr(&fps->regs.xsave, XFEATURE_SSE);
+		if (!xmm) {
+			memset(dst, 0, len);
+			goto out_unlock;
+		}
+	} else {
+		xmm = &fps->regs.fxsave.xmm_space[0];
+	}
+
+	memcpy(dst, xmm + regno * 16, len);
+
+out_unlock:
+	fpregs_unlock();
+	return ret;
+}
+#endif /* CONFIG_HAVE_USER_SIMD_REG_ACCESS */
 
 void kernel_fpu_begin_mask(unsigned int kfpu_mask)
 {
