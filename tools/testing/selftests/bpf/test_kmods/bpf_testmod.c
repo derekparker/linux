@@ -22,6 +22,9 @@
 #include <linux/rcupdate_trace.h>
 #include <net/sock.h>
 #include <linux/namei.h>
+#ifdef CONFIG_X86_64
+#include <asm/fpu/api.h>
+#endif
 #include "bpf_testmod.h"
 #include "bpf_testmod_kfunc.h"
 
@@ -1943,6 +1946,18 @@ __bpf_kfunc void bpf_kfunc_trigger_ctx_check(void)
 	irq_work_queue(&ctx_check_irq);
 }
 
+#ifdef CONFIG_X86_64
+/* Hook target reached while the kernel owns the FPU registers */
+noinline void bpf_testmod_test_kernel_fpu_fn(void) { barrier(); }
+
+__bpf_kfunc void bpf_kfunc_trigger_kernel_fpu(void)
+{
+	kernel_fpu_begin();
+	bpf_testmod_test_kernel_fpu_fn();
+	kernel_fpu_end();
+}
+#endif
+
 BTF_KFUNCS_START(bpf_testmod_check_kfunc_ids)
 BTF_ID_FLAGS(func, bpf_testmod_test_mod_kfunc, KF_SPINLOCK_SAFE)
 BTF_ID_FLAGS(func, bpf_kfunc_call_test1)
@@ -2034,6 +2049,9 @@ BTF_ID_FLAGS(func, bpf_kfunc_implicit_arg, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_kfunc_implicit_arg_legacy, KF_IMPLICIT_ARGS)
 BTF_ID_FLAGS(func, bpf_kfunc_implicit_arg_legacy_impl)
 BTF_ID_FLAGS(func, bpf_kfunc_trigger_ctx_check)
+#ifdef CONFIG_X86_64
+BTF_ID_FLAGS(func, bpf_kfunc_trigger_kernel_fpu)
+#endif
 BTF_KFUNCS_END(bpf_testmod_check_kfunc_ids)
 
 static int bpf_testmod_ops_init(struct btf *btf)

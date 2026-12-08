@@ -380,5 +380,7 @@ void bpf_kfunc_put_default_trusted_ptr_test(struct prog_test_member *trusted_ptr
 void bpf_testmod_test_hardirq_fn(void);
 void bpf_testmod_test_softirq_fn(void);
 void bpf_kfunc_trigger_ctx_check(void) __ksym;
+void bpf_testmod_test_kernel_fpu_fn(void);
+void bpf_kfunc_trigger_kernel_fpu(void) __ksym;
 
 #endif /* _BPF_TESTMOD_KFUNC_H */
