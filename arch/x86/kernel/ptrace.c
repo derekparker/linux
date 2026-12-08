@@ -25,6 +25,7 @@
 #include <linux/export.h>
 #include <linux/context_tracking.h>
 #include <linux/nospec.h>
+#include <linux/simd_regs.h>
 
 #include <linux/uaccess.h>
 #include <asm/processor.h>
@@ -1404,6 +1405,23 @@ const struct user_regset_view *task_user_regset_view(struct task_struct *task)
 	return &user_x86_64_view;
 #endif
 }
+
+#ifdef CONFIG_HAVE_USER_SIMD_REG_ACCESS
+/*
+ * Register numbers 0-15 select XMM0-XMM15 in the 64-bit FP regset. The
+ * 32-bit view has a different layout, so only 64-bit tasks are supported.
+ */
+int arch_user_simd_reg_offset(u32 regno, u32 len, unsigned int *note_type)
+{
+	if (regno >= 16 || (len != 8 && len != 16))
+		return -EINVAL;
+	if (!user_64bit_mode(task_pt_regs(current)))
+		return -EOPNOTSUPP;
+
+	*note_type = NT_PRFPREG;
+	return offsetof(struct user_i387_struct, xmm_space) + regno * 16;
+}
+#endif
 
 void send_sigtrap(struct pt_regs *regs, int error_code, int si_code)
 {
