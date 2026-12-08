@@ -132,6 +132,7 @@ struct uprobe_task {
 	struct return_instance		*ri_pool;
 	struct timer_list		ri_timer;
 	seqcount_t			ri_seqcount;
+	bool				signal_denied;
 
 	union {
 		struct {
@@ -147,9 +148,12 @@ struct uprobe_task {
 
 	struct uprobe			*active_uprobe;
 	unsigned long			xol_vaddr;
-	bool				signal_denied;
 
 	struct arch_uprobe              *auprobe;
+#ifdef CONFIG_BPF_EVENTS
+	/* Run context of the BPF uprobe program being dispatched */
+	struct bpf_run_ctx		*bpf_run_ctx;
+#endif
 };
 
 struct return_consumer {
