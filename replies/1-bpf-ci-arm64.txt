@@ -1,0 +1,27 @@
+From: Derek Parker <deparker@redhat.com>
+Subject: Re: [RFC PATCH bpf-next 1/2] bpf: Add kfunc to read user floating-point registers
+
+> On arm64, the NT_PRFPREG getter called here may write current's saved FP
+> state without holding the FPSIMD context.  Is that safe with IRQs enabled?
+
+I believe this race is benign, and it isn't new with this kfunc.
+
+Core dumps already call the same getter on current with IRQs on, via
+fill_thread_core_info() -> regset_get_alloc() -> fpr_get(), so the gap
+between fpsimd_preserve_current_state() and sve_to_fpsimd() is reachable
+today. Current is in the kernel, so its user FP registers can't change
+underneath us, and both writers store the same values.
+
+If fpr_get() should hold the FPSIMD context across sve_to_fpsimd(), that
+seems like a fix for the arm64 getter, which would cover core dumps too,
+rather than something each caller should work around.
+
+> Should the kfunc satisfy the getter's precondition on arm64, for
+> example by not rejecting IRQs-off there, or by flushing the state first?
+
+The IRQs-off check is there for x86: xfpregs_get() calls fpregs_lock(),
+which uses local_bh_disable() and isn't safe with IRQs disabled. Allowing
+IRQs-off only on arm64 would add arch-specific code to a generic kfunc to
+avoid a race with no visible effect, so I'd rather leave it as is.
+
+Derek

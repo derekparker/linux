@@ -1,0 +1,12 @@
+From: Derek Parker <deparker@redhat.com>
+Subject: Re: [RFC PATCH bpf-next 2/2] selftests/bpf: Test reading user floating-point registers
+
+> Does uprobe_user_fpregs__attach() fail the whole test when kprobe.multi
+> is unsupported?
+
+It does, but the BPF selftests config requires CONFIG_FPROBE=y, and
+other tests attach kprobe.multi programs alongside others the same way
+(missed_kprobe_recursion, for example). I'd rather keep the test simple
+than handle kernels built without the required config.
+
+Derek

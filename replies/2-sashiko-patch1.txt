@@ -1,0 +1,42 @@
+From: Derek Parker <deparker@redhat.com>
+Subject: Re: [RFC PATCH bpf-next 1/2] bpf: Add kfunc to read user floating-point registers
+
+> Can regset_get(current, ...) return stale FP registers on MIPS and
+> C-SKY?
+
+Yes, this looks right. On both, the NT_PRFPREG getter reads the saved
+thread state without first saving the live FPU state when the target is
+current, so the kfunc can return stale values. As far as I can tell,
+core dumps have the same problem there, since they call the same getter
+on current. The other architectures with uprobes save current's live
+state in their getters.
+
+I think the fix belongs in those two getters rather than in the kfunc.
+I'll look at adding them as preparatory patches in the next version.
+
+> Does hardcoding NT_PRFPREG prevent uprobes from reading hardware FP
+> registers on ARM, AArch32 compat, and x86-32?
+
+This is intentional. The kfunc returns what PTRACE_GETREGSET returns for
+NT_PRFPREG, so the contents are up to each architecture:
+
+- On 32-bit ARM it's the FPA state; the VFP registers are in NT_ARM_VFP.
+- AArch32 tasks on arm64 have no NT_PRFPREG, so the kfunc returns
+  -EOPNOTSUPP.
+- On x86-32 the ABI passes floats on the stack and returns them in
+  st(0), which NT_PRFPREG includes.
+
+I didn't take the note type as an argument because other regsets can be
+much larger than the on-stack buffer (x86 XSTATE, arm64 SVE), and their
+getters would each need checking for use from this context. Reading
+NT_ARM_VFP on 32-bit ARM could be a follow-up if there's interest.
+
+> Is sizeof(elf_fpregset_t) large enough for 32-bit compat tasks on SPARC64?
+
+No, but it's safe: the range is checked against sizeof(elf_fpregset_t)
+as well as the regset size, so reading past the native size in a compat
+task returns -EINVAL rather than overflowing. I don't think 32-bit tasks
+on sparc64 justify a larger buffer, but I can change it if anyone
+disagrees.
+
+Derek
