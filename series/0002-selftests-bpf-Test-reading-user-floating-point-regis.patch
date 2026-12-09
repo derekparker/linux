@@ -1,0 +1,278 @@
+From f22acc7a3e401dff095032fd775905fd6a13af36 Mon Sep 17 00:00:00 2001
+From: Derek Parker <deparker@redhat.com>
+Date: Tue, 8 Dec 2026 11:34:14 -0800
+Subject: [RFC PATCH bpf-next 2/2] selftests/bpf: Test reading user
+ floating-point registers
+
+On x86-64 and arm64, read the registers of all eight floating-point
+arguments in one call at uprobe entry, and the return value register at
+return. Both architectures pass them in the low half of 16-byte
+registers: XMM0-XMM7, in struct fxregs_state, and V0-V7, in struct
+user_fpsimd_state. Check that a range past the end of the register set,
+or one whose end wraps around, gives -EINVAL.
+
+On every architecture, check that the kfunc returns -EOPNOTSUPP and
+zeroes the destination in a kprobe and a kprobe.multi probe on the
+getpgid syscall from the test thread, and returns -EAGAIN in a uprobe
+with interrupts disabled.
+
+In the verifier, check that dst__sz is bounded by the destination, that
+a non-context first argument is rejected, and that other program types
+can't call the kfunc.
+
+Signed-off-by: Derek Parker <deparker@redhat.com>
+---
+ .../bpf/prog_tests/uprobe_user_fpregs.c       | 73 +++++++++++++++
+ .../selftests/bpf/prog_tests/verifier.c       |  2 +
+ .../selftests/bpf/progs/uprobe_user_fpregs.c  | 90 +++++++++++++++++++
+ .../bpf/progs/verifier_user_fpregs.c          | 41 +++++++++
+ 4 files changed, 206 insertions(+)
+ create mode 100644 tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c
+ create mode 100644 tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c
+ create mode 100644 tools/testing/selftests/bpf/progs/verifier_user_fpregs.c
+
+diff --git a/tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c b/tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c
+new file mode 100644
+index 000000000000..0a260bfa1580
+--- /dev/null
++++ b/tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <test_progs.h>
++#include "uprobe_user_fpregs.skel.h"
++
++/* __weak stops inlining and constant propagation into the arguments. */
++__weak double user_fpregs_trigger_fp8(double a, double b, double c, double d,
++				      double e, double f, double g, double h)
++{
++	return a + b + c + d + e + f + g + h;
++}
++
++static void subtest_uprobe(struct uprobe_user_fpregs *skel)
++{
++#if defined(__x86_64__) || defined(__aarch64__)
++	static const double in[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
++	double sum;
++	int i;
++
++	sum = user_fpregs_trigger_fp8(in[0], in[1], in[2], in[3],
++				      in[4], in[5], in[6], in[7]);
++	ASSERT_EQ(skel->bss->args_rc, 0, "args_rc");
++	/* Each argument is in the low half of its 16-byte register. */
++	for (i = 0; i < ARRAY_SIZE(in); i++)
++		ASSERT_MEMEQ(&skel->bss->args[2 * i], &in[i], sizeof(in[i]), "arg");
++	ASSERT_EQ(skel->bss->ret_rc, 0, "ret_rc");
++	ASSERT_MEMEQ(&skel->bss->ret_val, &sum, sizeof(sum), "ret_val");
++	ASSERT_EQ(skel->bss->past_end_rc, -EINVAL, "past_end_rc");
++	ASSERT_EQ(skel->bss->wrap_rc, -EINVAL, "wrap_rc");
++#else
++	test__skip();
++#endif
++}
++
++/* With interrupts disabled, the kfunc must not call the FP regset getters. */
++static void subtest_irqs_disabled(struct uprobe_user_fpregs *skel)
++{
++	skel->bss->irq_rc = 0;
++	user_fpregs_trigger_fp8(1, 2, 3, 4, 5, 6, 7, 8);
++	ASSERT_EQ(skel->bss->irq_rc, -EAGAIN, "irq_rc");
++}
++
++/* Kernel probes must not read user registers; the destination is zeroed. */
++static void subtest_kprobe_refused(struct uprobe_user_fpregs *skel)
++{
++	syscall(__NR_getpgid, 0);
++	ASSERT_EQ(skel->bss->kprobe_rc, -EOPNOTSUPP, "kprobe_rc");
++	ASSERT_EQ(skel->bss->kprobe_val, 0, "kprobe_val");
++	ASSERT_EQ(skel->bss->kmulti_rc, -EOPNOTSUPP, "kmulti_rc");
++	ASSERT_EQ(skel->bss->kmulti_val, 0, "kmulti_val");
++}
++
++void test_uprobe_user_fpregs(void)
++{
++	struct uprobe_user_fpregs *skel;
++
++	skel = uprobe_user_fpregs__open_and_load();
++	if (!ASSERT_OK_PTR(skel, "open_and_load"))
++		return;
++
++	skel->bss->tid = sys_gettid();
++	if (!ASSERT_OK(uprobe_user_fpregs__attach(skel), "attach"))
++		goto cleanup;
++
++	if (test__start_subtest("uprobe"))
++		subtest_uprobe(skel);
++	if (test__start_subtest("irqs_disabled"))
++		subtest_irqs_disabled(skel);
++	if (test__start_subtest("kprobe_refused"))
++		subtest_kprobe_refused(skel);
++
++cleanup:
++	uprobe_user_fpregs__destroy(skel);
++}
+diff --git a/tools/testing/selftests/bpf/prog_tests/verifier.c b/tools/testing/selftests/bpf/prog_tests/verifier.c
+index f6bc573886b4..b0a380b860b8 100644
+--- a/tools/testing/selftests/bpf/prog_tests/verifier.c
++++ b/tools/testing/selftests/bpf/prog_tests/verifier.c
+@@ -156,6 +156,7 @@
+ #include "verifier_unwind.skel.h"
+ #include "verifier_unpriv_perf.skel.h"
+ #include "verifier_uprobe_write_ctx.skel.h"
++#include "verifier_user_fpregs.skel.h"
+ #include "verifier_value_adj_spill.skel.h"
+ #include "verifier_value.skel.h"
+ #include "verifier_value_illegal_alu.skel.h"
+@@ -385,6 +386,7 @@ void test_verifier_unpriv(void)               { RUN(verifier_unpriv); }
+ void test_verifier_unwind(void)               { RUN(verifier_unwind); }
+ void test_verifier_unpriv_perf(void)          { RUN(verifier_unpriv_perf); }
+ void test_verifier_uprobe_write_ctx(void)     { RUN(verifier_uprobe_write_ctx); }
++void test_verifier_user_fpregs(void)          { RUN(verifier_user_fpregs); }
+ void test_verifier_value_adj_spill(void)      { RUN(verifier_value_adj_spill); }
+ void test_verifier_value(void)                { RUN(verifier_value); }
+ void test_verifier_value_illegal_alu(void)    { RUN(verifier_value_illegal_alu); }
+diff --git a/tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c b/tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c
+new file mode 100644
+index 000000000000..7b910bbb751f
+--- /dev/null
++++ b/tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-2.0
++#include "vmlinux.h"
++#include <bpf/bpf_helpers.h>
++#include <bpf/bpf_tracing.h>
++#include "bpf_misc.h"
++
++char _license[] SEC("license") = "GPL";
++
++/*
++ * Where NT_PRFPREG keeps the 16-byte register of the nth FP argument, for the
++ * architectures the uprobe subtest runs on.
++ */
++#if defined(__TARGET_ARCH_x86)
++#define FP_ARG_OFFSET(n) (offsetof(struct fxregs_state, xmm_space) + 16 * (n))
++#define FPREGS_SIZE	sizeof(struct fxregs_state)
++#elif defined(__TARGET_ARCH_arm64)
++#define FP_ARG_OFFSET(n) (offsetof(struct user_fpsimd_state, vregs) + 16 * (n))
++#define FPREGS_SIZE	sizeof(struct user_fpsimd_state)
++#else
++#define FP_ARG_OFFSET(n) 0
++#define FPREGS_SIZE	0
++#endif
++
++int tid;
++
++__u64 args[16];		/* the 16-byte registers of the first 8 FP arguments */
++int args_rc;
++int past_end_rc;
++int wrap_rc;
++
++SEC("uprobe//proc/self/exe:user_fpregs_trigger_fp8")
++int BPF_UPROBE(handle_entry)
++{
++	__u64 buf[2];
++
++	args_rc = bpf_get_user_fpregs(ctx, args, sizeof(args), FP_ARG_OFFSET(0));
++	past_end_rc = bpf_get_user_fpregs(ctx, buf, sizeof(buf), FPREGS_SIZE - 8);
++	wrap_rc = bpf_get_user_fpregs(ctx, buf, sizeof(buf), 0xfffffff8);
++	return 0;
++}
++
++__u64 ret_val;
++int ret_rc;
++
++SEC("uretprobe//proc/self/exe:user_fpregs_trigger_fp8")
++int BPF_URETPROBE(handle_return)
++{
++	ret_rc = bpf_get_user_fpregs(ctx, &ret_val, sizeof(ret_val), FP_ARG_OFFSET(0));
++	return 0;
++}
++
++int irq_rc;
++
++SEC("uprobe//proc/self/exe:user_fpregs_trigger_fp8")
++int BPF_UPROBE(handle_irqs_off)
++{
++	unsigned long flags;
++	__u64 v;
++
++	bpf_local_irq_save(&flags);
++	irq_rc = bpf_get_user_fpregs(ctx, &v, sizeof(v), 0);
++	bpf_local_irq_restore(&flags);
++	return 0;
++}
++
++int kprobe_rc;
++__u64 kprobe_val;
++
++SEC("kprobe/" SYS_PREFIX "sys_getpgid")
++int kernel_probe(struct pt_regs *ctx)
++{
++	if ((__u32)bpf_get_current_pid_tgid() != tid)
++		return 0;
++	kprobe_val = 42;
++	kprobe_rc = bpf_get_user_fpregs(ctx, &kprobe_val, sizeof(kprobe_val), 0);
++	return 0;
++}
++
++int kmulti_rc;
++__u64 kmulti_val;
++
++SEC("kprobe.multi/" SYS_PREFIX "sys_getpgid")
++int kernel_multi_probe(struct pt_regs *ctx)
++{
++	if ((__u32)bpf_get_current_pid_tgid() != tid)
++		return 0;
++	kmulti_val = 42;
++	kmulti_rc = bpf_get_user_fpregs(ctx, &kmulti_val, sizeof(kmulti_val), 0);
++	return 0;
++}
+diff --git a/tools/testing/selftests/bpf/progs/verifier_user_fpregs.c b/tools/testing/selftests/bpf/progs/verifier_user_fpregs.c
+new file mode 100644
+index 000000000000..82744190ee3e
+--- /dev/null
++++ b/tools/testing/selftests/bpf/progs/verifier_user_fpregs.c
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: GPL-2.0
++#include "vmlinux.h"
++#include <bpf/bpf_helpers.h>
++#include "bpf_misc.h"
++
++SEC("uprobe")
++__description("bpf_get_user_fpregs: dst__sz past the end of the stack is rejected")
++__failure __msg("R2 and R3 memory, len pair leads to invalid memory access")
++int user_fpregs_overflow(void *ctx)
++{
++	__u64 v = 0;
++
++	/* 16 bytes into an 8-byte stack variable */
++	bpf_get_user_fpregs(ctx, &v, 16, 0);
++	return 0;
++}
++
++SEC("uprobe")
++__description("bpf_get_user_fpregs: a non-context pointer is rejected")
++__failure __msg("R1 type=fp expected=ctx")
++int user_fpregs_fake_ctx(void *ctx)
++{
++	__u64 regs[32] = {};
++	__u64 v = 0;
++
++	bpf_get_user_fpregs((void *)regs, &v, sizeof(v), 0);
++	return 0;
++}
++
++SEC("tc")
++__description("bpf_get_user_fpregs: not available to non-kprobe program types")
++__failure __msg("calling kernel function bpf_get_user_fpregs is not allowed")
++int user_fpregs_wrong_prog_type(void *ctx)
++{
++	__u64 v = 0;
++
++	bpf_get_user_fpregs(ctx, &v, sizeof(v), 0);
++	return 0;
++}
++
++char _license[] SEC("license") = "GPL";
+-- 
+2.56.1
+

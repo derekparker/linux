@@ -1,0 +1,70 @@
+From f22acc7a3e401dff095032fd775905fd6a13af36 Mon Sep 17 00:00:00 2001
+From: Derek Parker <deparker@redhat.com>
+Date: Wed, 9 Dec 2026 10:07:09 -0800
+Subject: [RFC PATCH bpf-next 0/2] bpf: Read user floating-point registers from uprobes
+
+Tracing tools that use BPF uprobes can't read a floating-point argument
+or return value if its only copy is in a register. The uprobe sees the
+general-purpose registers in pt_regs, and there's nothing on the stack
+for bpf_probe_read_user() to read. On x86-64, C and C++ (the SysV ABI),
+Rust, and Go (its register ABI) all pass floats in XMM registers, so
+this blocks, for example, float support in the eBPF tracing backend of
+Delve, the Go debugger.
+
+Add a kfunc for uprobe programs that reads the current task's user
+floating-point registers:
+
+	int bpf_get_user_fpregs(void *ctx, void *dst__uninit, u32 dst__sz,
+				u32 offset);
+
+It copies a byte range of the task's NT_PRFPREG regset, in the layout
+PTRACE_GETREGSET returns, through ptrace's find_regset() and
+regset_get(). The regset getters handle the current task's live
+registers. On x86-64 XMMn is at
+offsetof(struct fxregs_state, xmm_space) + 16 * n.
+
+Legacy perf-event uprobes and kprobes load as the same program type,
+so the kfunc only reads when the context is the task's user register
+frame, task_pt_regs(current). Kernel probes get -EOPNOTSUPP and a
+zeroed buffer.
+
+The selftests passed in QEMU (TCG) on x86-64 with normal, noxsave and
+PREEMPT_RT boots, and on arm64, s390x and ppc64le; lockdep was enabled
+on all but ppc64le. The floating-point read subtest runs on x86-64 and
+arm64, and skips elsewhere. With the context and interrupt checks
+removed, the kprobe, kprobe.multi and interrupt subtests fail on x86-64
+and arm64, and on x86-64 a kernel probe reads the task's x87 control
+word. A Delve build using the kfunc traces float arguments and results
+correctly on x86-64, in both optimized and unoptimized Go programs.
+
+As a follow-up, I'd like to add offset helpers to libbpf's
+bpf_tracing.h next to PT_REGS_PARM*(), such as PT_FPREGS_PARMn_OFFSET
+for the nth floating-point argument and PT_FPREGS_RC_OFFSET for a
+return value, defined per architecture.
+
+Disclosure: I used an AI coding assistant for research, code
+generation, and drafting the commit messages and this cover letter.
+
+Derek Parker (2):
+  bpf: Add kfunc to read user floating-point registers
+  selftests/bpf: Test reading user floating-point registers
+
+ Documentation/bpf/kfuncs.rst                  | 11 +++
+ include/linux/regset.h                        |  3 +
+ kernel/bpf/verifier.c                         |  9 +-
+ kernel/ptrace.c                               |  2 +-
+ kernel/trace/bpf_trace.c                      | 80 +++++++++++++++++
+ .../bpf/prog_tests/uprobe_user_fpregs.c       | 73 +++++++++++++++
+ .../selftests/bpf/prog_tests/verifier.c       |  2 +
+ .../selftests/bpf/progs/uprobe_user_fpregs.c  | 90 +++++++++++++++++++
+ .../bpf/progs/verifier_user_fpregs.c          | 41 +++++++++
+ 9 files changed, 309 insertions(+), 2 deletions(-)
+ create mode 100644 tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c
+ create mode 100644 tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c
+ create mode 100644 tools/testing/selftests/bpf/progs/verifier_user_fpregs.c
+
+
+base-commit: a1cee05b9e57ac871fbc20ff7dfc093b22b9923f
+-- 
+2.56.1
+
