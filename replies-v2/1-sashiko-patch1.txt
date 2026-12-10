@@ -1,0 +1,13 @@
+From: Derek Parker <deparker@redhat.com>
+Subject: Re: [PATCH bpf-next v2 1/2] bpf: Add kfunc to read user floating-point registers
+
+> Can bpf_get_user_fpregs() trigger unaligned kernel stores when a BPF
+> program passes a byte-aligned dst__uninit?
+
+Yes. Some getters, such as riscv_fpr_get(), store through membuf_store(),
+which does a typed store, so an unaligned destination can fault. ptrace
+avoids this by reading into a buffer from regset_get_alloc(). The RFC
+used an aligned bounce buffer, which v2 dropped. v3 will use
+regset_get_alloc() as ptrace does.
+
+Derek

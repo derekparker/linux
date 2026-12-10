@@ -1,0 +1,10 @@
+From: Derek Parker <deparker@redhat.com>
+Subject: Re: [PATCH bpf-next v2 2/2] selftests/bpf: Test reading user floating-point registers
+
+> Can subtest_async_cb() observe wq_done == 1 before the stores to wq_rc
+> and wq_val are visible on weakly-ordered architectures such as arm64?
+
+Yes. v3 will set wq_done with __sync_fetch_and_add() and poll it with
+__atomic_load_n(..., __ATOMIC_ACQUIRE), as the ksock_wq test does.
+
+Derek
