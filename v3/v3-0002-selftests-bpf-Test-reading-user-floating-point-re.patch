@@ -1,0 +1,290 @@
+From d504c9e0af4fbd2b6062f0c63461bd25f492ccab Mon Sep 17 00:00:00 2001
+From: Derek Parker <deparker@redhat.com>
+Date: Tue, 8 Dec 2026 11:34:14 -0800
+Subject: [PATCH bpf-next v3 2/2] selftests/bpf: Test reading user
+ floating-point registers
+
+Test bpf_get_user_fpregs() on x86-64 and arm64, where the first eight
+floating-point arguments are in XMM0-7 (struct fxregs_state) or V0-7
+(struct user_fpsimd_state). A sleepable uprobe reads them and a
+uretprobe reads the return value. The destination is 16 bytes longer
+than the register set, to check that the kfunc returns the size of the
+register set.
+
+Also test that a bpf_wq callback gets -EPERM, and that the verifier
+rejects the kfunc in a kprobe, with interrupts disabled, past the end of
+the destination, and in a non-KPROBE program. The bpf_wq subtest skips
+where bpf_wq_init() fails with -ENOMEM, as on ppc64, which lacks the
+cmpxchg_double that kmalloc_nolock() needs.
+
+Signed-off-by: Derek Parker <deparker@redhat.com>
+---
+ .../bpf/prog_tests/uprobe_user_fpregs.c       | 79 +++++++++++++++++
+ .../selftests/bpf/prog_tests/verifier.c       |  2 +
+ .../selftests/bpf/progs/uprobe_user_fpregs.c  | 86 +++++++++++++++++++
+ .../bpf/progs/verifier_user_fpregs.c          | 54 ++++++++++++
+ 4 files changed, 221 insertions(+)
+ create mode 100644 tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c
+ create mode 100644 tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c
+ create mode 100644 tools/testing/selftests/bpf/progs/verifier_user_fpregs.c
+
+diff --git a/tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c b/tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c
+new file mode 100644
+index 000000000000..e6f2f484b193
+--- /dev/null
++++ b/tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <test_progs.h>
++#include "uprobe_user_fpregs.skel.h"
++
++/* __weak stops inlining and constant propagation into the arguments. */
++__weak double user_fpregs_trigger_fp8(double a, double b, double c, double d,
++				      double e, double f, double g, double h)
++{
++	return a + b + c + d + e + f + g + h;
++}
++
++__weak void user_fpregs_trigger_wq(void)
++{
++	asm volatile ("");
++}
++
++static void subtest_uprobe(struct uprobe_user_fpregs *skel)
++{
++#if defined(__x86_64__) || defined(__aarch64__)
++	static const double in[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
++	size_t size = sizeof(skel->bss->fpregs);
++	double sum;
++	int i;
++
++	sum = user_fpregs_trigger_fp8(in[0], in[1], in[2], in[3],
++				      in[4], in[5], in[6], in[7]);
++	if (!ASSERT_EQ(skel->bss->entry_rc, size - 16, "entry_rc"))
++		return;
++	/* Each argument is in the low half of its 16-byte register. */
++	for (i = 0; i < ARRAY_SIZE(in); i++)
++		ASSERT_MEMEQ(&skel->bss->args[2 * i], &in[i], sizeof(in[i]), "arg");
++
++	ASSERT_EQ(skel->bss->ret_rc, sizeof(skel->bss->ret_fpregs), "ret_rc");
++	ASSERT_MEMEQ(&skel->bss->ret_val, &sum, sizeof(sum), "ret_val");
++#else
++	test__skip();
++#endif
++}
++
++/* bpf_wq callbacks run in a kworker, not in the probed task. */
++static void subtest_async_cb(struct uprobe_user_fpregs *skel)
++{
++	int i;
++
++	user_fpregs_trigger_wq();
++	/* bpf_wq_init() needs kmalloc_nolock(), which fails without cmpxchg_double */
++	if (skel->bss->wq_init_rc == -ENOMEM) {
++		test__skip();
++		return;
++	}
++	for (i = 0; i < 10000; i++) {
++		if (__atomic_load_n(&skel->bss->wq_done, __ATOMIC_ACQUIRE))
++			break;
++		usleep(1000);
++	}
++	if (!ASSERT_EQ(skel->bss->wq_done, 1, "wq_done"))
++		return;
++	ASSERT_EQ(skel->bss->wq_rc, -EPERM, "wq_rc");
++}
++
++void test_uprobe_user_fpregs(void)
++{
++	struct uprobe_user_fpregs *skel;
++
++	skel = uprobe_user_fpregs__open_and_load();
++	if (!ASSERT_OK_PTR(skel, "open_and_load"))
++		return;
++
++	if (!ASSERT_OK(uprobe_user_fpregs__attach(skel), "attach"))
++		goto cleanup;
++
++	if (test__start_subtest("uprobe"))
++		subtest_uprobe(skel);
++	if (test__start_subtest("async_cb"))
++		subtest_async_cb(skel);
++
++cleanup:
++	uprobe_user_fpregs__destroy(skel);
++}
+diff --git a/tools/testing/selftests/bpf/prog_tests/verifier.c b/tools/testing/selftests/bpf/prog_tests/verifier.c
+index f6bc573886b4..b0a380b860b8 100644
+--- a/tools/testing/selftests/bpf/prog_tests/verifier.c
++++ b/tools/testing/selftests/bpf/prog_tests/verifier.c
+@@ -156,6 +156,7 @@
+ #include "verifier_unwind.skel.h"
+ #include "verifier_unpriv_perf.skel.h"
+ #include "verifier_uprobe_write_ctx.skel.h"
++#include "verifier_user_fpregs.skel.h"
+ #include "verifier_value_adj_spill.skel.h"
+ #include "verifier_value.skel.h"
+ #include "verifier_value_illegal_alu.skel.h"
+@@ -385,6 +386,7 @@ void test_verifier_unpriv(void)               { RUN(verifier_unpriv); }
+ void test_verifier_unwind(void)               { RUN(verifier_unwind); }
+ void test_verifier_unpriv_perf(void)          { RUN(verifier_unpriv_perf); }
+ void test_verifier_uprobe_write_ctx(void)     { RUN(verifier_uprobe_write_ctx); }
++void test_verifier_user_fpregs(void)          { RUN(verifier_user_fpregs); }
+ void test_verifier_value_adj_spill(void)      { RUN(verifier_value_adj_spill); }
+ void test_verifier_value(void)                { RUN(verifier_value); }
+ void test_verifier_value_illegal_alu(void)    { RUN(verifier_value_illegal_alu); }
+diff --git a/tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c b/tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c
+new file mode 100644
+index 000000000000..2998472a1bd5
+--- /dev/null
++++ b/tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-2.0
++#include "vmlinux.h"
++#include <bpf/bpf_helpers.h>
++#include "bpf_experimental.h"
++
++char _license[] SEC("license") = "GPL";
++
++/*
++ * The size of NT_PRFPREG and where it keeps the 16-byte register of the
++ * nth FP argument, for the architectures the uprobe subtest runs on.
++ */
++#if defined(__TARGET_ARCH_x86)
++#define FP_ARG_OFFSET(n) (offsetof(struct fxregs_state, xmm_space) + 16 * (n))
++#define FPREGS_SIZE	sizeof(struct fxregs_state)
++#elif defined(__TARGET_ARCH_arm64)
++#define FP_ARG_OFFSET(n) (offsetof(struct user_fpsimd_state, vregs) + 16 * (n))
++#define FPREGS_SIZE	sizeof(struct user_fpsimd_state)
++#else
++#define FP_ARG_OFFSET(n) 0
++#define FPREGS_SIZE	512
++#endif
++
++/* 16 bytes longer than the register set, to check the size returned */
++__u8 fpregs[FPREGS_SIZE + 16];
++int entry_rc;
++__u64 args[16];		/* the 16-byte registers of the first 8 FP arguments */
++
++SEC("uprobe.s//proc/self/exe:user_fpregs_trigger_fp8")
++int handle_entry(void *ctx)
++{
++	entry_rc = bpf_get_user_fpregs(fpregs, sizeof(fpregs));
++	__builtin_memcpy(args, fpregs + FP_ARG_OFFSET(0), sizeof(args));
++	return 0;
++}
++
++__u8 ret_fpregs[FPREGS_SIZE];
++int ret_rc;
++__u64 ret_val;
++
++SEC("uretprobe.s//proc/self/exe:user_fpregs_trigger_fp8")
++int handle_return(void *ctx)
++{
++	ret_rc = bpf_get_user_fpregs(ret_fpregs, sizeof(ret_fpregs));
++	__builtin_memcpy(&ret_val, ret_fpregs + FP_ARG_OFFSET(0), sizeof(ret_val));
++	return 0;
++}
++
++struct elem {
++	struct bpf_wq w;
++};
++
++struct {
++	__uint(type, BPF_MAP_TYPE_ARRAY);
++	__uint(max_entries, 1);
++	__type(key, int);
++	__type(value, struct elem);
++} wq_map SEC(".maps");
++
++int wq_init_rc;
++int wq_rc;
++int wq_done;
++
++static int wq_cb(void *map, int *key, void *value)
++{
++	__u64 val;
++
++	wq_rc = bpf_get_user_fpregs(&val, sizeof(val));
++	__sync_fetch_and_add(&wq_done, 1);
++	return 0;
++}
++
++SEC("uprobe.s//proc/self/exe:user_fpregs_trigger_wq")
++int handle_wq(void *ctx)
++{
++	struct elem *e;
++	int key = 0;
++
++	e = bpf_map_lookup_elem(&wq_map, &key);
++	if (!e)
++		return 0;
++	wq_init_rc = bpf_wq_init(&e->w, &wq_map, 0);
++	if (wq_init_rc || bpf_wq_set_callback(&e->w, wq_cb, 0))
++		return 0;
++	bpf_wq_start(&e->w, 0);
++	return 0;
++}
+diff --git a/tools/testing/selftests/bpf/progs/verifier_user_fpregs.c b/tools/testing/selftests/bpf/progs/verifier_user_fpregs.c
+new file mode 100644
+index 000000000000..29c17ecaa94d
+--- /dev/null
++++ b/tools/testing/selftests/bpf/progs/verifier_user_fpregs.c
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: GPL-2.0
++#include "vmlinux.h"
++#include <bpf/bpf_helpers.h>
++#include "bpf_misc.h"
++
++SEC("uprobe.s")
++__description("bpf_get_user_fpregs: dst__sz past the end of the stack is rejected")
++__failure __msg("R1 and R2 memory, len pair leads to invalid memory access")
++int user_fpregs_overflow(void *ctx)
++{
++	__u64 v = 0;
++
++	/* 16 bytes into an 8-byte stack variable */
++	bpf_get_user_fpregs(&v, 16);
++	return 0;
++}
++
++SEC("kprobe")
++__description("bpf_get_user_fpregs: not available to kprobes")
++__failure __msg("program must be sleepable to call sleepable kfunc bpf_get_user_fpregs")
++int user_fpregs_kprobe(void *ctx)
++{
++	__u64 v;
++
++	bpf_get_user_fpregs(&v, sizeof(v));
++	return 0;
++}
++
++SEC("uprobe.s")
++__description("bpf_get_user_fpregs: not available with interrupts disabled")
++__failure __msg("kernel func bpf_get_user_fpregs is sleepable within IRQ-disabled region")
++int user_fpregs_irqs_off(void *ctx)
++{
++	unsigned long flags;
++	__u64 v;
++
++	bpf_local_irq_save(&flags);
++	bpf_get_user_fpregs(&v, sizeof(v));
++	bpf_local_irq_restore(&flags);
++	return 0;
++}
++
++SEC("tc")
++__description("bpf_get_user_fpregs: not available to non-kprobe program types")
++__failure __msg("calling kernel function bpf_get_user_fpregs is not allowed")
++int user_fpregs_wrong_prog_type(void *ctx)
++{
++	__u64 v = 0;
++
++	bpf_get_user_fpregs(&v, sizeof(v));
++	return 0;
++}
++
++char _license[] SEC("license") = "GPL";
+-- 
+2.56.1
+

@@ -1,0 +1,88 @@
+From d504c9e0af4fbd2b6062f0c63461bd25f492ccab Mon Sep 17 00:00:00 2001
+From: Derek Parker <deparker@redhat.com>
+Date: Thu, 10 Dec 2026 18:31:56 -0800
+Subject: [PATCH bpf-next v3 0/2] bpf: Read user floating-point registers from uprobes
+
+Tracing tools that use BPF uprobes can't read a floating-point argument
+or return value if its only copy is in a register. The uprobe sees the
+general-purpose registers in pt_regs, and there's nothing on the stack
+for bpf_probe_read_user() to read. On x86-64, C and C++ (the SysV ABI),
+Rust, and Go (its register ABI) all pass floats in XMM registers, so
+this blocks, for example, float support in the eBPF tracing backend of
+Delve, the Go debugger.
+
+Add a sleepable kfunc that copies the current task's user floating-point
+registers:
+
+	int bpf_get_user_fpregs(void *dst__uninit, u32 dst__sz);
+
+It copies the start of the task's NT_PRFPREG regset, in the layout
+PTRACE_GETREGSET returns, through ptrace's find_regset() and
+regset_get_alloc(), and returns the number of bytes copied. On x86-64
+XMMn is at offsetof(struct fxregs_state, xmm_space) + 16 * n. Only
+uprobes can attach a sleepable KPROBE program, so the kfunc always runs
+in the probed task with interrupts on. bpf_wq and bpf_task_work
+callbacks get -EPERM.
+
+On MIPS and C-SKY, the NT_PRFPREG getters don't save current's live
+FPU state first, so the kfunc can return stale values there, as their
+core dumps can.
+
+The selftests pass in QEMU (TCG) on x86-64 with normal, noxsave and
+PREEMPT_RT boots, and on arm64, s390x and ppc64le; lockdep was enabled
+on all but ppc64le. The floating-point read subtest runs on x86-64 and
+arm64 and skips elsewhere. The bpf_wq subtest skips on ppc64le, where
+bpf_wq_init() fails without cmpxchg_double. With the async callback
+check removed, the bpf_wq subtest oopses x86-64: the getter runs on a
+kworker, and kernel threads have no FPU state there. A Delve build using
+the kfunc traces float arguments and results correctly on x86-64, in
+both optimized and unoptimized Go programs.
+
+As a follow-up, I'd like to add offset helpers to libbpf's
+bpf_tracing.h next to PT_REGS_PARM*(), such as PT_FPREGS_PARMn_OFFSET
+for the nth floating-point argument and PT_FPREGS_RC_OFFSET for a
+return value, defined per architecture.
+
+Changes since v2:
+- Read through regset_get_alloc(), as ptrace does, so getters that
+  store through typed pointers get an aligned buffer (Sashiko)
+- Drop the memset and the dead CONFIG_HAVE_ARCH_TRACEHOOK check (Alexei)
+- Order the bpf_wq subtest's done flag as the ksock_wq test does
+  (Sashiko)
+
+Changes since RFC:
+- Make the kfunc sleepable, and drop the context argument, the offset
+  argument, the verifier special case and the runtime context and
+  interrupt checks (Alexei)
+- Return -EPERM in async callbacks (Alexei)
+- Test the kprobe and interrupt cases in the verifier, and add a bpf_wq
+  subtest
+
+v2: https://lore.kernel.org/bpf/20261210223553.2612208-1-deparker@redhat.com/
+RFC: https://lore.kernel.org/bpf/20261209182601.2492487-1-deparker@redhat.com/
+
+Disclosure: I used an AI coding assistant for research, code
+generation, and drafting the commit messages and this cover letter.
+
+Derek Parker (2):
+  bpf: Add kfunc to read user floating-point registers
+  selftests/bpf: Test reading user floating-point registers
+
+ Documentation/bpf/kfuncs.rst                  | 11 +++
+ include/linux/regset.h                        |  3 +
+ kernel/ptrace.c                               |  2 +-
+ kernel/trace/bpf_trace.c                      | 46 ++++++++++
+ .../bpf/prog_tests/uprobe_user_fpregs.c       | 79 +++++++++++++++++
+ .../selftests/bpf/prog_tests/verifier.c       |  2 +
+ .../selftests/bpf/progs/uprobe_user_fpregs.c  | 86 +++++++++++++++++++
+ .../bpf/progs/verifier_user_fpregs.c          | 54 ++++++++++++
+ 8 files changed, 282 insertions(+), 1 deletion(-)
+ create mode 100644 tools/testing/selftests/bpf/prog_tests/uprobe_user_fpregs.c
+ create mode 100644 tools/testing/selftests/bpf/progs/uprobe_user_fpregs.c
+ create mode 100644 tools/testing/selftests/bpf/progs/verifier_user_fpregs.c
+
+
+base-commit: a1cee05b9e57ac871fbc20ff7dfc093b22b9923f
+-- 
+2.56.1
+

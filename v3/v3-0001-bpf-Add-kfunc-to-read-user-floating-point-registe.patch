@@ -1,0 +1,163 @@
+From ffa257911c41dac5002769672281ff396d766518 Mon Sep 17 00:00:00 2001
+From: Derek Parker <deparker@redhat.com>
+Date: Tue, 8 Dec 2026 11:34:14 -0800
+Subject: [PATCH bpf-next v3 1/2] bpf: Add kfunc to read user floating-point
+ registers
+
+A uprobe gets the general-purpose registers in pt_regs, but a
+floating-point argument or return value is often only in a register:
+the x86-64 SysV and Go register ABIs pass them in XMM registers, and
+optimized code may never spill them to the stack. Add
+bpf_get_user_fpregs() so a uprobe can read them.
+
+The kfunc copies the current task's NT_PRFPREG regset, in the layout
+PTRACE_GETREGSET returns. On x86-64 that is struct fxregs_state, so XMMn
+is at offsetof(struct fxregs_state, xmm_space) + 16 * n. Look the regset
+up with ptrace's find_regset(), made non-static for this, and read it
+with regset_get_alloc(), as ptrace does. Some getters store through
+typed pointers, so they need its aligned buffer rather than the BPF
+program's. The getters save the current task's live registers first.
+
+Make the kfunc sleepable. Only uprobes can attach a sleepable KPROBE
+program, and they run in the probed task with interrupts on, which the
+getters need: some use local_bh_disable(). bpf_wq and bpf_task_work
+callbacks are sleepable too, but run in another task, such as a kworker
+with no FPU state, so return -EPERM there.
+
+Return the number of bytes copied. KF_PERFMON marks the kfunc as
+exposing user register contents.
+
+Signed-off-by: Derek Parker <deparker@redhat.com>
+---
+ Documentation/bpf/kfuncs.rst | 11 +++++++++
+ include/linux/regset.h       |  3 +++
+ kernel/ptrace.c              |  2 +-
+ kernel/trace/bpf_trace.c     | 46 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/bpf/kfuncs.rst b/Documentation/bpf/kfuncs.rst
+index ab29552cddd7..67b059eea9ba 100644
+--- a/Documentation/bpf/kfuncs.rst
++++ b/Documentation/bpf/kfuncs.rst
+@@ -995,3 +995,14 @@ mapping performed by these kfuncs.
+ 
+ .. kernel-doc:: kernel/bpf/helpers.c
+    :identifiers: bpf_copy_to_user bpf_user_anon_mmap bpf_user_munmap
++
++4.5 User floating-point register kfuncs
++---------------------------------------
++
++``bpf_get_user_fpregs()`` lets a sleepable uprobe read floating-point
++arguments and return values held in registers. It copies the current task's
++floating-point registers, laid out as ``PTRACE_GETREGSET`` returns them for
++``NT_PRFPREG``.
++
++.. kernel-doc:: kernel/trace/bpf_trace.c
++   :identifiers: bpf_get_user_fpregs
+diff --git a/include/linux/regset.h b/include/linux/regset.h
+index ad1ca6fe04f4..8a77d38dd130 100644
+--- a/include/linux/regset.h
++++ b/include/linux/regset.h
+@@ -307,6 +307,9 @@ static inline void user_regset_copyin_ignore(unsigned int *pos,
+ 	}
+ }
+ 
++extern const struct user_regset *
++find_regset(const struct user_regset_view *view, unsigned int type);
++
+ extern int regset_get(struct task_struct *target,
+ 		      const struct user_regset *regset,
+ 		      unsigned int size, void *data);
+diff --git a/kernel/ptrace.c b/kernel/ptrace.c
+index 3f2fe68ccb14..311dd46d50ed 100644
+--- a/kernel/ptrace.c
++++ b/kernel/ptrace.c
+@@ -896,7 +896,7 @@ static int ptrace_resume(struct task_struct *child, long request,
+ 
+ #ifdef CONFIG_HAVE_ARCH_TRACEHOOK
+ 
+-static const struct user_regset *
++const struct user_regset *
+ find_regset(const struct user_regset_view *view, unsigned int type)
+ {
+ 	const struct user_regset *regset;
+diff --git a/kernel/trace/bpf_trace.c b/kernel/trace/bpf_trace.c
+index 2031c3727320..5ed4e9bd135e 100644
+--- a/kernel/trace/bpf_trace.c
++++ b/kernel/trace/bpf_trace.c
+@@ -24,6 +24,7 @@
+ #include <linux/key.h>
+ #include <linux/namei.h>
+ #include <linux/file.h>
++#include <linux/regset.h>
+ 
+ #include <net/bpf_sk_storage.h>
+ 
+@@ -3459,6 +3460,41 @@ __bpf_kfunc __u64 *bpf_session_cookie(void *ctx)
+ 	return session_ctx->data;
+ }
+ 
++/**
++ * bpf_get_user_fpregs - Read the current task's user floating-point registers
++ * @dst__uninit: destination buffer; its previous contents are not read
++ * @dst__sz: size of @dst__uninit in bytes
++ *
++ * Copy up to @dst__sz bytes of the current task's floating-point register
++ * set, in the layout PTRACE_GETREGSET returns for NT_PRFPREG. A sleepable
++ * uprobe can use this to read floating-point arguments and return values.
++ *
++ * Return: the number of bytes copied, -EPERM in a bpf_wq or bpf_task_work
++ * callback, -EOPNOTSUPP if the architecture has no FP register set, -ENOMEM,
++ * or another negative error from the architecture's register set getter.
++ */
++__bpf_kfunc int bpf_get_user_fpregs(void *dst__uninit, u32 dst__sz)
++{
++	const struct user_regset *regset;
++	void *buf;
++	int ret;
++
++	/* bpf_wq and bpf_task_work callbacks don't run in a uprobe */
++	if (bpf_in_async_cb())
++		return -EPERM;
++
++	regset = find_regset(task_user_regset_view(current), NT_PRFPREG);
++	if (!regset)
++		return -EOPNOTSUPP;
++
++	/* As ptrace does, give the getter an aligned buffer */
++	ret = regset_get_alloc(current, regset, dst__sz, &buf);
++	if (ret > 0)
++		memcpy(dst__uninit, buf, ret);
++	kvfree(buf);
++	return ret;
++}
++
+ __bpf_kfunc_end_defs();
+ 
+ BTF_KFUNCS_START(session_kfunc_set_ids)
+@@ -3483,12 +3519,22 @@ static const struct btf_kfunc_id_set bpf_session_kfunc_set = {
+ 	.filter = bpf_session_filter,
+ };
+ 
++BTF_KFUNCS_START(user_fpregs_kfunc_set_ids)
++BTF_ID_FLAGS(func, bpf_get_user_fpregs, KF_SLEEPABLE | KF_PERFMON)
++BTF_KFUNCS_END(user_fpregs_kfunc_set_ids)
++
++static const struct btf_kfunc_id_set bpf_user_fpregs_kfunc_set = {
++	.owner = THIS_MODULE,
++	.set = &user_fpregs_kfunc_set_ids,
++};
++
+ static int __init bpf_trace_kfuncs_init(void)
+ {
+ 	int err = 0;
+ 
+ 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_KPROBE, &bpf_session_kfunc_set);
+ 	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_TRACING, &bpf_session_kfunc_set);
++	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_KPROBE, &bpf_user_fpregs_kfunc_set);
+ 
+ 	return err;
+ }
+-- 
+2.56.1
+
